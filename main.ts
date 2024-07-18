@@ -19,7 +19,7 @@ const getApi = async () => {
 }
 
 const sendAndWaitForComplete = async (tx: SubmittableExtrinsic<"promise", ISubmittableResult>, signer: KeyringPair, nonce?: number):
-                                      Promise<ISubmittableResult> => new Promise((resolve, reject) => {
+  Promise<ISubmittableResult> => new Promise((resolve, reject) => {
   tx.signAndSend(signer, { nonce }, (result) => {
     const status = result.status;
     if (status.isInBlock || status.isFinalized) resolve(result);
