@@ -1,82 +1,81 @@
 import { options } from '@frequency-chain/api-augment';
-import { ApiPromise, WsProvider } from "@polkadot/api";
-import { Keyring } from "@polkadot/keyring";
-import { KeyringPair } from "@polkadot/keyring/types";
-import { SubmittableExtrinsic } from '@polkadot/api/types';
-import { ISubmittableResult } from '@polkadot/types/types';
+import {ApiPromise, HttpProvider, WsProvider} from "@polkadot/api";
+import {encodeAddress} from "@polkadot/keyring";
+import {StorageKey, u32} from "@polkadot/types";
+import {appendFile} from "node:fs";
 
-// const WEBSOCKET_URL = 'wss://0.rpc.frequency.xyz'; // Mainnet
+const CENTS = 1000000n;
+const DOLLARS = 100n * CENTS;
+
+// mainnet
+// const WEBSOCKET_URL = 'wss://0.rpc.frequency.xyz';
+const WEBSOCKET_URL = 'https://frequency-polkadot.api.onfinality.io/rpc?apikey=896e8ccb-08f5-47a8-aba5-f3529988f78c'
+const LAST_KEY_FILE= ''
+
 // const WEBSOCKET_URL = 'wss://0.rpc.testnet.amplica.io'; // Testnet (paseo)
-const WEBSOCKET_URL = 'ws://127.0.0.1:9944'; // Localhost
+// const WEBSOCKET_URL = 'ws://127.0.0.1:9944'; // Localhost
 
 const getApi = async () => {
   const api = await ApiPromise.create({
-    provider: new WsProvider('ws://127.0.0.1:9944'),
+    provider: new HttpProvider(WEBSOCKET_URL),
     ...options,
   });
   await api.isReady;
   return api;
 }
 
-const sendAndWaitForComplete = async (tx: SubmittableExtrinsic<"promise", ISubmittableResult>, signer: KeyringPair, nonce?: number):
-  Promise<ISubmittableResult> => new Promise((resolve, reject) => {
-  tx.signAndSend(signer, { nonce }, (result) => {
-    const status = result.status;
-    if (status.isInBlock || status.isFinalized) resolve(result);
-    if (status.isInvalid || status.isDropped || status.isRetracted || status.isUsurped || status.isDropped) {
-      console.error(status.toHuman())
-      reject(status.toHuman());
-    }
-  })
-});
-
-const getOrCreateAndStakeProvider = async (url: string, newName: string, api: ApiPromise): Promise<number> => {
-  const wallet = new Keyring();
-  const provider = wallet.createFromUri(url, undefined, "sr25519");
-
-  const msaQuery =  await api.query.msa.publicKeyToMsaId(provider.address);
-  let msa = 0;
-  if (msaQuery.isSome) {
-    msa = msaQuery.unwrap().toNumber();
-    const providerQuery = await api.query.msa.providerToRegistryEntry(msa);
-    if (providerQuery.isSome) { console.log("returning because there was a provider"); return msa }
-  }
-
-  // const accountInfo = await api.query.system.account(provider.address);
-  // if (accountInfo.data.free < new BN(1000000)) { throw `balance too low? free: ${accountInfo.data.free.toHuman()}, frozen: ${accountInfo.data.reserved.toHuman()}`  }
-
-  if (msa === 0 ) {
-    let result = await sendAndWaitForComplete(api.tx.msa.create(), provider);
-    if (result.isError) { throw "failed to create Msa" }
-    msa = (await api.query.msa.publicKeyToMsaId(provider.address)).unwrap().toNumber()
-  }
-  let providerResult = await api.query.msa.providerToRegistryEntry(msa);
-  if (providerResult.isNone) {
-    let result = await sendAndWaitForComplete(api.tx.msa.createProvider(newName), provider);
-    if (result.isError) {throw "failed to create Provider" }
-  }
-
-  let result = await sendAndWaitForComplete(api.tx.capacity.stake(msa, 2_500_000), provider);
-  if (result.isError) {throw "failed to stake to Provider"   }
-  return msa;
+interface AccountInfo {
+  account_id: string;
+  free_balance: bigint;
+  reserved_balance: bigint;
 }
 
-const boostProvider = async(booster: KeyringPair, target: number, api: ApiPromise): Promise<void> => {
-  let result = await sendAndWaitForComplete(api.tx.capacity.providerBoost(target, 9999999n), booster);
-  if (result.isError) { throw "failed to boost"; }
-  return;
+interface FrameSystemAccountInfo {
+  nonce: u32;
+  consumers: u32;
+  providers: u32;
+  sufficients: u32;
+  data: AccountInfo;
 }
-
 
 const main = async () => {
   console.log("Connecting to the API...");
   const api = await getApi();
 
-  let msa = await getOrCreateAndStakeProvider("//Alice", "Allus", api);
-  console.log(`MSA is ${msa}`);
-  const wallet = new Keyring();
-  const booster = wallet.createFromUri("//Bob", undefined, "sr25519");
-  await boostProvider(booster, msa, api);
+  let pageSize = 10;
+  let result: AccountInfo[] = [];
+  let last_key: string = "";
+  let pages = 1;
+  const enough = 1000; // limit number of pages
+
+  while (true) {
+    if (pages >= enough) break;
+    let query = await api.query.system.account.entriesPaged({ args: [], pageSize, startKey: last_key });
+    if (query.length == 0) {
+      console.log("No accounts found.");
+      break;
+    }
+    console.log("processing page ", pages);
+    for (const [storageKey, value] of query) {
+      const account_id = encodeAddress(storageKey.slice(-32));
+      const userInfo: FrameSystemAccountInfo = value as unknown as FrameSystemAccountInfo;
+      let free_balance = userInfo.data.free_balance;
+      let reserved_balance = userInfo.data.reserved_balance;
+      if (free_balance + reserved_balance > 1000000n*DOLLARS) {
+        result.push({ account_id, free_balance, reserved_balance });
+        console.log("found rich user", account_id, free_balance, reserved_balance);
+      }
+      last_key = storageKey.toString();
+    }
+    pages++;
+    await new Promise(res => setTimeout(res, 500));
+  }
+
+  console.log(result);
 }
 
-main()
+main().then(result => {
+  console.log("THE END");
+}).finally(() => {
+      process.exit(0)
+});
