@@ -1,23 +1,27 @@
 import { options } from '@frequency-chain/api-augment';
 import {ApiPromise, HttpProvider, WsProvider} from "@polkadot/api";
 import {encodeAddress} from "@polkadot/keyring";
-import {StorageKey, u32} from "@polkadot/types";
-import {appendFile} from "node:fs";
+import { u32} from "@polkadot/types";
+import {existsSync, readFileSync, writeFileSync} from "node:fs";
 
+const LAST_KEY_FILE = "./last-key.txt";
 const CENTS = 1000000n;
 const DOLLARS = 100n * CENTS;
+const CHAIN_PREFIX=90;
 
 // mainnet
-// const WEBSOCKET_URL = 'wss://0.rpc.frequency.xyz';
-const WEBSOCKET_URL = 'https://frequency-polkadot.api.onfinality.io/rpc?apikey=896e8ccb-08f5-47a8-aba5-f3529988f78c'
-const LAST_KEY_FILE= ''
-
+const WEBSOCKET_URL = 'wss://0.rpc.frequency.xyz';
 // const WEBSOCKET_URL = 'wss://0.rpc.testnet.amplica.io'; // Testnet (paseo)
-// const WEBSOCKET_URL = 'ws://127.0.0.1:9944'; // Localhost
+//const WEBSOCKET_URL = 'ws://127.0.0.1:9944'; // Localhost
+
+let lastKey = "";
+
+// proposer: f6aJtyQ7W8MUcUPsKTamArfaBvidE6VieZMJ45KPnnok1EBDQ
+// beneficiary: f6caU2sSoMVMjdVcsoTqeghBTt2P7rBd4KVidnbifGnxBTiE8
 
 const getApi = async () => {
   const api = await ApiPromise.create({
-    provider: new HttpProvider(WEBSOCKET_URL),
+    provider: new WsProvider(WEBSOCKET_URL),
     ...options,
   });
   await api.isReady;
@@ -26,8 +30,9 @@ const getApi = async () => {
 
 interface AccountInfo {
   account_id: string;
-  free_balance: bigint;
-  reserved_balance: bigint;
+  free: bigint;
+  reserved: bigint;
+  frozen: bigint;
 }
 
 interface FrameSystemAccountInfo {
@@ -38,43 +43,85 @@ interface FrameSystemAccountInfo {
   data: AccountInfo;
 }
 
+
+// Define a signal handler
+function signalHandler(signal) {
+    console.info(`Received signal: ${signal}.  Writing last key: `);
+    console.info(lastKey);
+    setLastKey(lastKey);
+    process.exit(0);
+}
+
+// Trap specific signals
+process.on('SIGINT', () => signalHandler('SIGINT')); // Ctrl+C
+process.on('SIGTERM', () => signalHandler('SIGTERM')); // Termination signal
+
+const getLastKey = (): string => {
+    if (existsSync(LAST_KEY_FILE)) {
+        const lk = readFileSync(LAST_KEY_FILE, 'utf8').toString();
+        return lk;
+    }
+    return "";
+}
+
+const setLastKey = (lk: string): void => {
+    writeFileSync(LAST_KEY_FILE, lk);
+}
+
+const valueToHuman = (value: bigint): string => {
+    let resultNums: string[] = [];
+    const inDollars = Math.trunc(Number(value / DOLLARS));
+    const dolStr = inDollars.toString(10);
+    for (let i=dolStr.length; i>=0; i = i-3) {
+        const firstIndex = i<3 ? 0 : i-3;
+        let res = dolStr.slice(firstIndex, i);
+        if (res.length) resultNums.push(res);
+    }
+    return resultNums.reverse().join('_')
+}
+
 const main = async () => {
   console.log("Connecting to the API...");
   const api = await getApi();
 
-  let pageSize = 10;
+  let pageSize = 30;
   let result: AccountInfo[] = [];
-  let last_key: string = "";
-  let pages = 1;
-  const enough = 1000; // limit number of pages
+  lastKey = getLastKey();
+  let queries = 1;
+  const enough = 1000; // limit number of queries
+
+  console.info("Starting with lastKey=", lastKey);
 
   while (true) {
-    if (pages >= enough) break;
-    let query = await api.query.system.account.entriesPaged({ args: [], pageSize, startKey: last_key });
+    if (queries >= enough) break;
+    let query = await api.query.system.account.entriesPaged({ args: [], pageSize, startKey: lastKey });
     if (query.length == 0) {
       console.log("No accounts found.");
       break;
     }
-    console.log("processing page ", pages);
+    console.log("processing query ", queries);
     for (const [storageKey, value] of query) {
-      const account_id = encodeAddress(storageKey.slice(-32));
+      const account_id = encodeAddress(storageKey.slice(-32), CHAIN_PREFIX);
       const userInfo: FrameSystemAccountInfo = value as unknown as FrameSystemAccountInfo;
-      let free_balance = userInfo.data.free_balance;
-      let reserved_balance = userInfo.data.reserved_balance;
-      if (free_balance + reserved_balance > 1000000n*DOLLARS) {
-        result.push({ account_id, free_balance, reserved_balance });
-        console.log("found rich user", account_id, free_balance, reserved_balance);
+      let free: bigint = userInfo.data.free;
+      let reserved: bigint = userInfo.data.reserved;
+      let frozen: bigint = userInfo.data.frozen;
+      if (free + reserved > 5000000n*DOLLARS) {
+        result.push({ account_id, free, reserved, frozen });
+        console.log({account_id})
       }
-      last_key = storageKey.toString();
+      lastKey = storageKey.toString()
     }
-    pages++;
-    await new Promise(res => setTimeout(res, 500));
+    queries++;
+    await new Promise(res => setTimeout(res, 1000));
   }
-
-  console.log(result);
+  await api.disconnect();
+  setLastKey(lastKey);
+  return result
 }
 
 main().then(result => {
+    console.log({result})
   console.log("THE END");
 }).finally(() => {
       process.exit(0)
