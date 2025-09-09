@@ -10,12 +10,11 @@ const main = async () => {
     const octokit = new Octokit({
         // Personal access token needs only Issues + Metadata access. Create your PAT here:
         // https://github.com/settings/personal-access-tokens
-        auth: process.env.GH_AUTH,
+        auth: process.env.LIBERTY_DSNP_GITHUB_TOKEN,
     })
 
-    const org = 'ProjectLibertyLabs';
-    for (let repo_name of ProjectLibertyOrgs.ProjectLibertyLabs) {
-    // for (let repo_name of ['gateway']) {
+    const org = 'LibertyDSNP';
+    for (let repo_name of ProjectLibertyOrgs.LibertyDSNP) {
         const due_on = "2025-12-31T11:59:08Z";
         const state = 'open'
 
@@ -39,8 +38,12 @@ const main = async () => {
             })
         } catch (error) {
             // @ts-ignore
-            if (error?.message?.includes('Resource not accessible by personal access token')) {
-                console.error("Unable to access repo: ", repo_name);
+            const msg = error?.message || '';
+            if (msg.includes('Resource not accessible by personal access token') ||
+                msg.includes('Repository was archived so is read-only.') ||
+                msg.includes('Validation Failed')
+            ) {
+                console.error([repo_name, msg].join(": "));
                 continue;
             }
             throw error;
