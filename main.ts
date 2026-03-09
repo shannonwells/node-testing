@@ -1,82 +1,112 @@
 import { options } from '@frequency-chain/api-augment';
 import { ApiPromise, WsProvider } from "@polkadot/api";
-import { Keyring } from "@polkadot/keyring";
-import { KeyringPair } from "@polkadot/keyring/types";
-import { SubmittableExtrinsic } from '@polkadot/api/types';
-import { ISubmittableResult } from '@polkadot/types/types';
+import {AccountInfo, AccountInfoWithTripleRefCount} from "@polkadot/types/interfaces";
 
-// const WEBSOCKET_URL = 'wss://0.rpc.frequency.xyz'; // Mainnet
-// const WEBSOCKET_URL = 'wss://0.rpc.testnet.amplica.io'; // Testnet (paseo)
-const WEBSOCKET_URL = 'ws://127.0.0.1:9944'; // Localhost
+const WEBSOCKET_MAINNET_URL = 'wss://0.rpc.frequency.xyz'; // Mainnet
+const WEBSOCKET_TESTNET_URL = 'wss://0.rpc.testnet.amplica.io'; // Testnet (paseo)
+const WEBSOCKET_LOCALHOST_URL = 'ws://127.0.0.1:9944'; // Localhost
 
 const getApi = async () => {
   const api = await ApiPromise.create({
-    provider: new WsProvider('ws://127.0.0.1:9944'),
+    provider: new WsProvider(WEBSOCKET_MAINNET_URL),
     ...options,
   });
   await api.isReady;
   return api;
 }
 
-const sendAndWaitForComplete = async (tx: SubmittableExtrinsic<"promise", ISubmittableResult>, signer: KeyringPair, nonce?: number):
-  Promise<ISubmittableResult> => new Promise((resolve, reject) => {
-  tx.signAndSend(signer, { nonce }, (result) => {
-    const status = result.status;
-    if (status.isInBlock || status.isFinalized) resolve(result);
-    if (status.isInvalid || status.isDropped || status.isRetracted || status.isUsurped || status.isDropped) {
-      console.error(status.toHuman())
-      reject(status.toHuman());
+async function reservedAt(blockNumber, who: string, api: ApiPromise) {
+    const hash = await api.rpc.chain.getBlockHash(blockNumber);
+    let apiAt  = await api.at(hash);
+    const account = await apiAt.query.system.account(who);
+    return account.data.reserved.toBigInt();
+}
+
+async function findFirstReserved(low: bigint, high: bigint, who: string, api: ApiPromise) {
+    let ans = 0n;
+    while (low <= high) {
+        const mid: bigint = low + (high - low)/2n;
+        const val = await reservedAt(mid, who, api);
+
+        if (val > 0n) {
+            ans = mid;
+            high = mid - 1n;
+        } else {
+            low = mid + 1n;
+        }
     }
-  })
-});
-
-const getOrCreateAndStakeProvider = async (url: string, newName: string, api: ApiPromise): Promise<number> => {
-  const wallet = new Keyring();
-  const provider = wallet.createFromUri(url, undefined, "sr25519");
-
-  const msaQuery =  await api.query.msa.publicKeyToMsaId(provider.address);
-  let msa = 0;
-  if (msaQuery.isSome) {
-    msa = msaQuery.unwrap().toNumber();
-    const providerQuery = await api.query.msa.providerToRegistryEntry(msa);
-    if (providerQuery.isSome) { console.log("returning because there was a provider"); return msa }
-  }
-
-  // const accountInfo = await api.query.system.account(provider.address);
-  // if (accountInfo.data.free < new BN(1000000)) { throw `balance too low? free: ${accountInfo.data.free.toHuman()}, frozen: ${accountInfo.data.reserved.toHuman()}`  }
-
-  if (msa === 0 ) {
-    let result = await sendAndWaitForComplete(api.tx.msa.create(), provider);
-    if (result.isError) { throw "failed to create Msa" }
-    msa = (await api.query.msa.publicKeyToMsaId(provider.address)).unwrap().toNumber()
-  }
-  let providerResult = await api.query.msa.providerToRegistryEntry(msa);
-  if (providerResult.isNone) {
-    let result = await sendAndWaitForComplete(api.tx.msa.createProvider(newName), provider);
-    if (result.isError) {throw "failed to create Provider" }
-  }
-
-  let result = await sendAndWaitForComplete(api.tx.capacity.stake(msa, 2_500_000), provider);
-  if (result.isError) {throw "failed to stake to Provider"   }
-  return msa;
+    return ans;
 }
-
-const boostProvider = async(booster: KeyringPair, target: number, api: ApiPromise): Promise<void> => {
-  let result = await sendAndWaitForComplete(api.tx.capacity.providerBoost(target, 9999999n), booster);
-  if (result.isError) { throw "failed to boost"; }
-  return;
-}
-
 
 const main = async () => {
   console.log("Connecting to the API...");
   const api = await getApi();
+    const who = 'f6arT3TiDrRAWbYcxmQrS2auUPuWbtDw5ud7z3Kibm15nHZyP';
+    const [account, reserves, holds, freezes, multisigs, publicProps] = await Promise.all([
+        api.query.system.account(who),
+        api.query.balances.reserves ? api.query.balances.reserves(who) : null,
+        api.query.balances.holds ? api.query.balances.holds(who) : null,
+        api.query.balances.freezes ? api.query.balances.freezes(who) : null,
+        api.query.multisig.multisigs.entries(),
+        api.query.democracy.publicProps()
+    ]);
 
-  let msa = await getOrCreateAndStakeProvider("//Alice", "Allus", api);
-  console.log(`MSA is ${msa}`);
-  const wallet = new Keyring();
-  const booster = wallet.createFromUri("//Bob", undefined, "sr25519");
-  await boostProvider(booster, msa, api);
+    console.log('ACCOUNT', account.toHuman());
+    console.log('has namedReserves =', !!api.query.balances.namedReserves);
+
+    if (api.query.balances.reserves) {
+        const key = api.query.balances.reserves.key(who);
+        console.log('balances.reserves key', key);
+        console.log('balances.reserves raw', await api.rpc.state.getStorage(key));
+    }
+
+    if (api.query.balances.namedReserves) {
+        const key = api.query.balances.namedReserves.key(who);
+        console.log('balances.namedReserves key', key);
+        console.log('balances.namedReserves raw', await api.rpc.state.getStorage(key));
+    }
+
+    if (api.query.balances.holds) {
+        const key = api.query.balances.holds.key(who);
+        console.log('balances.holds key', key);
+        console.log('balances.holds raw', await api.rpc.state.getStorage(key));
+    }
+
+    if (api.query.balances.locks){
+        const key = api.query.balances.locks.key(who);
+        console.log('balances.locks key', key);
+        console.log('balances.locks raw', await api.rpc.state.getStorage(key));
+    }
+
+    console.log(
+        'MULTISIGS_FOR_ACCOUNT',
+        multisigs
+            .filter(([key]) => key.args[0].toString() === who)
+            .map(([key, value]) => ({
+                key: key.args.map((a) => a.toString()),
+                value: value.toHuman()
+            }))
+    );
+
+    for (const [index] of publicProps) {
+        const dep = await api.query.democracy.depositOf(index);
+        const human = dep.toHuman();
+        if (JSON.stringify(human).includes(who)) {
+            console.log('DEMOCRACY_DEPOSIT_MATCH', index.toString(), human);
+        }
+    }
+
+    const currentBlock: bigint  = (await api.query.system.number()).toBigInt();
+    const firstReservedAt = await findFirstReserved(8000000n, currentBlock, who, api);
+    console.log('FIRST_RESERVED_AT', firstReservedAt);
 }
 
-main()
+
+main().then()
+    .catch(e => {
+        console.error('Error occurred:', e);
+    })
+    .finally(() => {
+    console.log('Done');
+    process.exit(0)
+});
